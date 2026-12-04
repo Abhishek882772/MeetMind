@@ -1,0 +1,11 @@
+node_modules
+.next
+dist
+build
+.env
+.env.local
+apps/server/data/*.json
+apps/server/uploads/*
+!apps/server/uploads/.gitkeep
+*.log
+.DS_Store

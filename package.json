@@ -1,0 +1,21 @@
+{
+  "name": "meetmind",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MeetMind — Browser-first AI meeting intelligence platform with live transcription and decision traceability",
+  "workspaces": [
+    "packages/shared",
+    "apps/server",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "concurrently -n SERVER,WEB -c cyan,magenta \"npm --workspace=apps/server run dev\" \"npm --workspace=apps/web run dev\"",
+    "dev:server": "npm --workspace=apps/server run dev",
+    "dev:web": "npm --workspace=apps/web run dev",
+    "build": "npm --workspace=packages/shared run build && npm --workspace=apps/server run build && npm --workspace=apps/web run build",
+    "typecheck": "npm --workspace=packages/shared run typecheck && npm --workspace=apps/server run typecheck && npm --workspace=apps/web run typecheck"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
