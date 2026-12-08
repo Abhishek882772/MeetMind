@@ -206,6 +206,16 @@ export function MeetingWorkspace({
               <button
                 type="button"
                 disabled={recorder.isProcessing}
+                onClick={() => void recorder.startRecording({ captureMic: false, captureTab: true, language })}
+                className="inline-flex items-center gap-2 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-4 py-2.5 text-sm font-semibold text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-60"
+              >
+                <MonitorSpeaker className="h-4 w-4" aria-hidden="true" />
+                <span>Record Tab (YouTube / Call)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={recorder.isProcessing}
                 onClick={() => void recorder.startRecording({ captureMic: true, captureTab: true, language })}
                 className="inline-flex items-center gap-2 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-4 py-2.5 text-sm font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-60"
               >

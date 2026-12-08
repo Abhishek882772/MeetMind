@@ -96,12 +96,21 @@ function saveJsonDb() {
 export async function initDatabase(): Promise<'mongodb' | 'local-json'> {
   ensureDirs();
   if (env.mongodbUri) {
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await mongoose.connect(env.mongodbUri, { serverSelectionTimeoutMS: 5000 });
+      await Promise.race([
+        mongoose.connect(env.mongodbUri, { serverSelectionTimeoutMS: 5000, connectTimeoutMS: 5000 }),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('MongoDB connection timed out after 6000ms')), 6000);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
       useMongo = true;
       console.log('[DB] Connected to MongoDB');
       return 'mongodb';
     } catch (err) {
+      if (timer) clearTimeout(timer);
+      void mongoose.disconnect().catch(() => undefined);
       console.warn('[DB] MongoDB connection failed, falling back to local JSON store:', (err as Error).message);
     }
   }

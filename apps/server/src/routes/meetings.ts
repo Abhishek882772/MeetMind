@@ -6,7 +6,9 @@ import { SpeakerDTO } from '@meetmind/shared';
 import { env } from '../config/env';
 import { db } from '../db/store';
 import { AuthedRequest, requireAuth } from '../middleware/auth';
-import { answerMeetingQuestion, generateMeetingIntelligence } from '../services/ai/intelligence';
+import { answerMeetingQuestion } from '../services/ai/intelligence';
+import { filterSegmentsForIntelligence, finalizeMeetingPipeline } from '../services/pipeline/forkPipeline';
+import { vectorMemory } from '../services/pipeline/vectorMemory';
 import { dispatchActionItemsWebhook } from '../services/webhook';
 
 const storage = multer.diskStorage({
@@ -54,8 +56,33 @@ meetingsRouter.post('/ask', async (req: AuthedRequest, res) => {
       return;
     }
 
-    const allSegments = await db.getAllSegmentsForOwner(req.auth!.userId);
-    const meetingIds = Array.from(new Set(allSegments.map((s) => s.meetingId)));
+    const userId = req.auth!.userId;
+    let vectorHits = vectorMemory.search(userId, question.trim(), 12);
+    const allSegments = await db.getAllSegmentsForOwner(userId);
+
+    if (vectorHits.length === 0 && allSegments.length > 0) {
+      // Cold-start hydration of Vector Index from MongoDB segments via Database Filter
+      const byMeeting = new Map<string, typeof allSegments>();
+      for (const seg of allSegments) {
+        const list = byMeeting.get(seg.meetingId) || [];
+        list.push(seg);
+        byMeeting.set(seg.meetingId, list);
+      }
+      for (const [mId, segs] of byMeeting.entries()) {
+        const filtered = filterSegmentsForIntelligence(segs);
+        vectorMemory.indexSegments(
+          userId,
+          mId,
+          segs[0].meetingTitle,
+          segs[0].meetingDate,
+          filtered.length > 0 ? filtered : segs
+        );
+      }
+      vectorHits = vectorMemory.search(userId, question.trim(), 12);
+    }
+
+    const candidateSegments = vectorHits.length > 0 ? vectorHits : allSegments;
+    const meetingIds = Array.from(new Set(candidateSegments.map((s) => s.meetingId)));
     const speakersByMeeting = new Map<string, SpeakerDTO[]>();
     await Promise.all(
       meetingIds.map(async (id) => {
@@ -63,7 +90,7 @@ meetingsRouter.post('/ask', async (req: AuthedRequest, res) => {
       })
     );
 
-    const answer = await answerMeetingQuestion(question.trim(), allSegments, speakersByMeeting);
+    const answer = await answerMeetingQuestion(question.trim(), candidateSegments, speakersByMeeting);
     res.json(answer);
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
@@ -112,6 +139,7 @@ meetingsRouter.delete('/:id', async (req: AuthedRequest, res) => {
     const filePath = path.join(env.uploadsDir, meeting.audioFilename);
     if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
   }
+  vectorMemory.invalidateMeeting(meeting.id);
   await db.deleteMeeting(meeting.id);
   res.json({ deleted: true });
 });
@@ -153,20 +181,10 @@ meetingsRouter.post('/:id/stop', async (req: AuthedRequest, res) => {
     }
 
     const { durationSeconds } = req.body as { durationSeconds?: number };
-    await db.updateMeeting(meeting.id, {
-      status: 'processing',
-      endedAt: new Date().toISOString(),
-      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+    const { meeting: updated, notes } = await finalizeMeetingPipeline({
+      meetingId: meeting.id,
+      durationSeconds,
     });
-
-    const [segments, speakers] = await Promise.all([
-      db.getSegments(meeting.id),
-      db.getSpeakers(meeting.id),
-    ]);
-
-    const notes = await generateMeetingIntelligence(meeting.id, segments, speakers);
-    await db.saveNotes(notes);
-    const updated = await db.updateMeeting(meeting.id, { status: 'completed' });
 
     res.json({ meeting: updated, notes });
   } catch (err) {
@@ -181,7 +199,9 @@ meetingsRouter.get('/:id/notes', async (req: AuthedRequest, res) => {
     res.status(404).json({ error: 'Meeting not found' });
     return;
   }
-  const notes = await db.getNotes(meeting.id);
+  const cached = vectorMemory.getCachedNotes(meeting.id);
+  const notes = cached || (await db.getNotes(meeting.id));
+  if (notes && !cached) vectorMemory.cacheNotes(meeting.id, notes);
   res.json({ notes });
 });
 
@@ -259,7 +279,9 @@ meetingsRouter.post('/:id/export-webhook', async (req: AuthedRequest, res) => {
       res.status(404).json({ error: 'Meeting not found' });
       return;
     }
-    const notes = await db.getNotes(meeting.id);
+    const cached = vectorMemory.getCachedNotes(meeting.id);
+  const notes = cached || (await db.getNotes(meeting.id));
+  if (notes && !cached) vectorMemory.cacheNotes(meeting.id, notes);
     if (!notes || notes.actionItems.length === 0) {
       res.status(400).json({ error: 'No action items to export' });
       return;

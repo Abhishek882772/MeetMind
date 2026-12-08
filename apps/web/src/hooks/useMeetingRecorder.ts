@@ -156,17 +156,25 @@ export function useMeetingRecorder({
       setIsProcessing(false);
     });
 
-    socket.on('stt:status', (payload: { source: AudioSource; mode: string; message?: string }) => {
-      if (payload.mode === 'fallback') {
-        setSttMode('browser-speech-fallback');
-        setWarning(
-          `${payload.message || 'Deepgram unavailable'} — automatically switched to Chrome/Edge Web Speech fallback.`
-        );
-        if (recordingRef.current && !pausedRef.current && micStreamRef.current && !speechRecRef.current) {
-          startFallbackRef.current(initialLanguage);
+    socket.on(
+      'stt:status',
+      (payload: { source: AudioSource; mode: string; provider?: string; chunkedTabActive?: boolean; message?: string }) => {
+        if (payload.mode === 'chunked-ai') {
+          setWarning(`Shared tab audio is transcribing via ${payload.provider === 'groq-whisper' ? 'Groq Whisper' : 'Gemini Audio'} (~3s chunks).`);
+          return;
+        }
+        if (payload.mode === 'fallback') {
+          setSttMode('browser-speech-fallback');
+          const tabMsg = payload.chunkedTabActive ? ' Tab audio switched to Gemini Audio.' : '';
+          setWarning(
+            `${payload.message || 'Deepgram unavailable'} — switched mic to Chrome/Edge Web Speech.${tabMsg}`
+          );
+          if (recordingRef.current && !pausedRef.current && micStreamRef.current && !speechRecRef.current) {
+            startFallbackRef.current(initialLanguage);
+          }
         }
       }
-    });
+    );
 
     socketRef.current = socket;
     return socket;
@@ -317,6 +325,34 @@ export function useMeetingRecorder({
     setIsPaused(false);
   }, []);
 
+  const requestTabAudioStream = useCallback(async (): Promise<MediaStream | null> => {
+    const displayOptions = {
+      video: { displaySurface: 'browser' },
+      audio: true,
+      systemAudio: 'include',
+      selfBrowserSurface: 'exclude',
+    } as DisplayMediaStreamOptions;
+
+    const displayStream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
+    const audioTracks = displayStream.getAudioTracks();
+    // We only need audio; stop the display video tracks cleanly after inspecting audio
+    displayStream.getVideoTracks().forEach((t) => t.stop());
+
+    if (audioTracks.length === 0) {
+      return null;
+    }
+
+    const tabStream = new MediaStream(audioTracks);
+    tabStreamRef.current = tabStream;
+    setTabActive(true);
+    audioTracks[0].onended = () => {
+      setTabActive(false);
+      setTabLevel(0);
+      setWarning('Shared tab audio stopped.');
+    };
+    return tabStream;
+  }, []);
+
   const startRecording = useCallback(
     async (opts: { captureMic: boolean; captureTab: boolean; language?: string }) => {
       setError(null);
@@ -343,33 +379,20 @@ export function useMeetingRecorder({
 
         let tabStream: MediaStream | null = null;
         if (opts.captureTab) {
-          const displayStream = await navigator.mediaDevices.getDisplayMedia({
-            video: true,
-            audio: true,
-          });
-          // We only capture tab audio; stop the video track immediately
-          displayStream.getVideoTracks().forEach((t) => t.stop());
-
-          if (displayStream.getAudioTracks().length === 0) {
-            setWarning(
-              'No audio track was shared from that tab. In Chrome/Edge, select a Browser Tab and enable "Also share tab audio".'
-            );
-          } else {
-            tabStream = new MediaStream(displayStream.getAudioTracks());
-            tabStreamRef.current = tabStream;
-            setTabActive(true);
+          tabStream = await requestTabAudioStream();
+          if (tabStream) {
             sources.push('tab');
-
-            displayStream.getAudioTracks()[0].onended = () => {
-              setTabActive(false);
-              setTabLevel(0);
-              setWarning('Shared tab audio stopped.');
-            };
+          } else if (micStream) {
+            setWarning(
+              'No tab audio was shared (only your mic is recording). In Chrome/Edge, select a Browser Tab and enable "Also share tab audio".'
+            );
           }
         }
 
         if (!micStream && !tabStream) {
-          throw new Error('At least one audio source (microphone or shared tab with audio) is required.');
+          throw new Error(
+            'No audio track was captured. In the Chrome/Edge popup, pick the "Chrome Tab / Edge Tab" tab, select your YouTube or meeting tab, and switch "Also share tab audio" ON.'
+          );
         }
 
         const ctx = new AudioContext({ sampleRate: 16000 });
@@ -422,36 +445,25 @@ export function useMeetingRecorder({
         setError((err as Error).message || 'Could not start recording');
       }
     },
-    [attachAudioStream, cleanupMedia, ensureSocket, initialLanguage, meetingId, startBrowserSpeechFallback]
+    [attachAudioStream, cleanupMedia, ensureSocket, initialLanguage, meetingId, requestTabAudioStream, startBrowserSpeechFallback]
   );
 
   const addTabSource = useCallback(async () => {
     setError(null);
     setWarning(null);
     try {
-      const displayStream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: true,
-      });
-      displayStream.getVideoTracks().forEach((t) => t.stop());
-
-      if (displayStream.getAudioTracks().length === 0) {
-        setWarning('No audio track detected. Make sure "Share tab audio" is checked in the browser prompt.');
+      const tabStream = await requestTabAudioStream();
+      if (!tabStream) {
+        setWarning(
+          'No audio track detected. In the browser popup, pick a Browser Tab and switch "Also share tab audio" ON.'
+        );
         return;
       }
-
-      const tabStream = new MediaStream(displayStream.getAudioTracks());
-      tabStreamRef.current = tabStream;
-      setTabActive(true);
       attachAudioStream(tabStream, 'tab');
-      displayStream.getAudioTracks()[0].onended = () => {
-        setTabActive(false);
-        setTabLevel(0);
-      };
     } catch (err) {
       setError((err as Error).message);
     }
-  }, [attachAudioStream]);
+  }, [attachAudioStream, requestTabAudioStream]);
 
   const togglePause = useCallback(() => {
     if (!isRecording) return;

@@ -4,13 +4,18 @@ import { AudioSource, LiveTranscriptEvent } from '@meetmind/shared';
 import { env } from '../config/env';
 import { db } from '../db/store';
 import { verifyToken } from '../middleware/auth';
+import { ChunkedSttSession } from '../services/stt/chunkedStt';
 import { DeepgramLiveSession } from '../services/stt/deepgramStream';
-import { generateMeetingIntelligence } from '../services/ai/intelligence';
+import { finalizeMeetingPipeline, ingestFinalizedSegment } from '../services/pipeline/forkPipeline';
 
 interface ActiveMeetingStreams {
   meetingId: string;
+  language: string;
   mic?: DeepgramLiveSession;
   tab?: DeepgramLiveSession;
+  chunkedMic?: ChunkedSttSession;
+  chunkedTab?: ChunkedSttSession;
+  deepgramFailed?: boolean;
   startedAtMs: number;
 }
 
@@ -41,49 +46,95 @@ export function attachMeetingSocket(httpServer: HttpServer): Server {
   io.on('connection', (socket: Socket) => {
     const userId = socket.data.auth.userId as string;
 
-    const getOrCreateDeepgram = (
+    const handleTranscriptEvent = async (
       session: ActiveMeetingStreams,
-      source: AudioSource,
-      language: string
-    ): DeepgramLiveSession | null => {
-      if (!DeepgramLiveSession.isConfigured()) return null;
-      if (source === 'mic' && session.mic) return session.mic;
-      if (source === 'tab' && session.tab) return session.tab;
+      evt: Omit<LiveTranscriptEvent, 'segmentId'> & { confidence?: number }
+    ) => {
+      if (!evt.isFinal) {
+        io.to(`meeting:${session.meetingId}`).emit('transcript:event', evt satisfies LiveTranscriptEvent);
+        return;
+      }
+      const meeting = await db.getMeetingById(session.meetingId);
+      const { segment: saved, speakers } = await ingestFinalizedSegment({
+        ownerId: meeting?.ownerId || userId,
+        meetingId: session.meetingId,
+        meetingTitle: meeting?.title || 'Untitled Meeting',
+        meetingDate: meeting?.startedAt || meeting?.createdAt || new Date().toISOString(),
+        speakerKey: evt.speakerKey,
+        source: evt.source,
+        text: evt.text,
+        startTime: evt.startTime,
+        endTime: evt.endTime,
+        confidence: evt.confidence,
+      });
+      io.to(`meeting:${session.meetingId}`).emit('speakers:sync', speakers);
+      io.to(`meeting:${session.meetingId}`).emit('transcript:event', {
+        type: 'transcript.final',
+        meetingId: session.meetingId,
+        segmentId: saved.id,
+        speakerKey: saved.speakerKey,
+        source: saved.source,
+        text: saved.text,
+        startTime: saved.startTime,
+        endTime: saved.endTime,
+        isFinal: true,
+        latencyMs: evt.latencyMs,
+      } satisfies LiveTranscriptEvent);
+    };
 
-      const dg = new DeepgramLiveSession(session.meetingId, source, language, {
-        onTranscript: async (evt) => {
-          if (!evt.isFinal) {
-            io.to(`meeting:${session.meetingId}`).emit('transcript:event', evt satisfies LiveTranscriptEvent);
-            return;
-          }
-          const saved = await db.addSegment({
-            meetingId: session.meetingId,
-            speakerKey: evt.speakerKey,
-            source: evt.source,
-            text: evt.text,
-            startTime: evt.startTime,
-            endTime: evt.endTime,
-            confidence: evt.confidence,
-          });
-          const speakers = await db.getSpeakers(session.meetingId);
-          io.to(`meeting:${session.meetingId}`).emit('speakers:sync', speakers);
-          io.to(`meeting:${session.meetingId}`).emit('transcript:event', {
-            type: 'transcript.final',
-            meetingId: session.meetingId,
-            segmentId: saved.id,
-            speakerKey: saved.speakerKey,
-            source: saved.source,
-            text: saved.text,
-            startTime: saved.startTime,
-            endTime: saved.endTime,
-            isFinal: true,
-            latencyMs: evt.latencyMs,
-          } satisfies LiveTranscriptEvent);
-        },
+    const getOrCreateChunkedStt = (
+      session: ActiveMeetingStreams,
+      source: AudioSource
+    ): ChunkedSttSession | null => {
+      if (!ChunkedSttSession.isConfigured()) return null;
+      if (source === 'mic' && session.chunkedMic) return session.chunkedMic;
+      if (source === 'tab' && session.chunkedTab) return session.chunkedTab;
+
+      const chunked = new ChunkedSttSession(session.meetingId, source, session.language, {
+        onTranscript: (evt) => void handleTranscriptEvent(session, evt),
         onError: (err) => {
           socket.emit('stt:status', {
             source,
+            mode: 'fallback-warning',
+            message: err.message,
+          });
+        },
+      });
+      if (source === 'mic') session.chunkedMic = chunked;
+      else session.chunkedTab = chunked;
+
+      socket.emit('stt:status', {
+        source,
+        mode: 'chunked-ai',
+        provider: ChunkedSttSession.getProviderName(),
+      });
+      return chunked;
+    };
+
+    const getOrCreateDeepgram = (
+      session: ActiveMeetingStreams,
+      source: AudioSource
+    ): DeepgramLiveSession | null => {
+      if (!DeepgramLiveSession.isConfigured() || session.deepgramFailed) return null;
+      if (source === 'mic' && session.mic) return session.mic;
+      if (source === 'tab' && session.tab) return session.tab;
+
+      const dg = new DeepgramLiveSession(session.meetingId, source, session.language, {
+        onTranscript: (evt) => void handleTranscriptEvent(session, evt),
+        onError: (err) => {
+          session.deepgramFailed = true;
+          session.mic?.close();
+          session.tab?.close();
+          session.mic = undefined;
+          session.tab = undefined;
+
+          if (ChunkedSttSession.isConfigured() && source === 'tab') {
+            getOrCreateChunkedStt(session, 'tab');
+          }
+          socket.emit('stt:status', {
+            source,
             mode: 'fallback',
+            chunkedTabActive: ChunkedSttSession.isConfigured(),
             message: err.message,
           });
         },
@@ -112,20 +163,24 @@ export function attachMeetingSocket(httpServer: HttpServer): Server {
         await socket.join(`meeting:${meeting.id}`);
 
         const startedAt = meeting.startedAt || new Date().toISOString();
+        const language = payload.language || meeting.language || 'en';
         await db.updateMeeting(meeting.id, {
           status: 'recording',
           startedAt,
-          language: payload.language || meeting.language,
+          language,
         });
 
         const existing = activeStreams.get(meeting.id);
         if (existing) {
           existing.mic?.close();
           existing.tab?.close();
+          await existing.chunkedMic?.close();
+          await existing.chunkedTab?.close();
         }
 
         const session: ActiveMeetingStreams = {
           meetingId: meeting.id,
+          language,
           startedAtMs: Date.now(),
         };
         activeStreams.set(meeting.id, session);
@@ -133,13 +188,16 @@ export function attachMeetingSocket(httpServer: HttpServer): Server {
         const sttMode = DeepgramLiveSession.isConfigured() ? 'deepgram' : 'browser-speech-fallback';
         if (sttMode === 'deepgram') {
           for (const src of payload.sources || ['mic']) {
-            getOrCreateDeepgram(session, src, payload.language || meeting.language);
+            getOrCreateDeepgram(session, src);
           }
+        } else if (ChunkedSttSession.isConfigured() && (payload.sources || []).includes('tab')) {
+          getOrCreateChunkedStt(session, 'tab');
         }
 
         socket.emit('session:ready', {
           meetingId: meeting.id,
           sttMode,
+          chunkedTabAvailable: ChunkedSttSession.isConfigured(),
           startedAt,
         });
       } catch (err) {
@@ -149,14 +207,22 @@ export function attachMeetingSocket(httpServer: HttpServer): Server {
 
     socket.on('audio:chunk', (payload: { meetingId: string; source: AudioSource; pcm16: ArrayBuffer | Buffer }) => {
       const session = activeStreams.get(payload.meetingId);
-      if (!session || !DeepgramLiveSession.isConfigured()) return;
-
-      const stream = getOrCreateDeepgram(session, payload.source, 'en');
-      if (!stream) return;
+      if (!session) return;
 
       const buf = Buffer.isBuffer(payload.pcm16) ? payload.pcm16 : Buffer.from(payload.pcm16);
-      if (buf.length > 0) {
-        stream.sendAudio(buf);
+      if (buf.length === 0) return;
+
+      const dgStream = getOrCreateDeepgram(session, payload.source);
+      if (dgStream) {
+        dgStream.sendAudio(buf);
+        return;
+      }
+
+      // Free fallback: transcribe shared tab audio (YouTube, calls) via Gemini / Groq chunked STT.
+      // Mic also falls back to chunked STT if tab-only or Web Speech isn't streaming client segments.
+      if (payload.source === 'tab' && ChunkedSttSession.isConfigured()) {
+        const chunked = getOrCreateChunkedStt(session, 'tab');
+        chunked?.sendAudio(buf);
       }
     });
 
@@ -195,15 +261,17 @@ export function attachMeetingSocket(httpServer: HttpServer): Server {
             return;
           }
 
-          const saved = await db.addSegment({
+          const { segment: saved, speakers } = await ingestFinalizedSegment({
+            ownerId: meeting.ownerId,
             meetingId: meeting.id,
+            meetingTitle: meeting.title,
+            meetingDate: meeting.startedAt || meeting.createdAt,
             speakerKey: payload.speakerKey,
             source: payload.source,
             text: cleanText,
             startTime: payload.startTime,
             endTime: payload.endTime,
           });
-          const speakers = await db.getSpeakers(meeting.id);
           io.to(`meeting:${meeting.id}`).emit('speakers:sync', speakers);
           io.to(`meeting:${meeting.id}`).emit('transcript:event', {
             type: 'transcript.final',
@@ -248,31 +316,23 @@ export function attachMeetingSocket(httpServer: HttpServer): Server {
         const meeting = await db.getMeetingById(payload.meetingId);
         if (!meeting || meeting.ownerId !== userId) return;
 
+        io.to(`meeting:${meeting.id}`).emit('session:status', { status: 'processing' });
+
         const session = activeStreams.get(meeting.id);
         if (session) {
           session.mic?.close();
           session.tab?.close();
+          await Promise.all([session.chunkedMic?.close(), session.chunkedTab?.close()]);
           activeStreams.delete(meeting.id);
         }
-
-        await db.updateMeeting(meeting.id, {
-          status: 'processing',
-          endedAt: new Date().toISOString(),
-          durationSeconds: payload.durationSeconds ?? meeting.durationSeconds,
-        });
-        io.to(`meeting:${meeting.id}`).emit('session:status', { status: 'processing' });
 
         // Give Deepgram final flush 400ms if active
         await new Promise((r) => setTimeout(r, 400));
 
-        const [segments, speakers] = await Promise.all([
-          db.getSegments(meeting.id),
-          db.getSpeakers(meeting.id),
-        ]);
-
-        const notes = await generateMeetingIntelligence(meeting.id, segments, speakers);
-        await db.saveNotes(notes);
-        const updated = await db.updateMeeting(meeting.id, { status: 'completed' });
+        const { meeting: updated, notes } = await finalizeMeetingPipeline({
+          meetingId: meeting.id,
+          durationSeconds: payload.durationSeconds ?? meeting.durationSeconds,
+        });
 
         io.to(`meeting:${meeting.id}`).emit('session:completed', {
           meeting: updated,

@@ -26,7 +26,12 @@ export function Navbar({ user, capabilities, onLogout }: NavbarProps) {
           {capabilities && (
             <div className="hidden md:flex items-center gap-1.5 text-xs text-subtle">
               <span className="rounded-full border border-slate-200 dark:border-slate-800 px-2.5 py-0.5">
-                STT: {capabilities.sttProvider === 'deepgram' ? 'Deepgram Live' : 'Web Speech + Demo'}
+                STT:{' '}
+                {capabilities.sttProvider === 'deepgram'
+                  ? 'Deepgram Live'
+                  : capabilities.sttProvider === 'gemini-chunked-and-web-speech'
+                    ? 'Gemini Tab + Web Speech'
+                    : 'Web Speech + Demo'}
               </span>
               <span className="rounded-full border border-slate-200 dark:border-slate-800 px-2.5 py-0.5">
                 AI: {capabilities.llmProvider}

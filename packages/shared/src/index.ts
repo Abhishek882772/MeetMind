@@ -149,7 +149,7 @@ export interface MeetingMemoryAnswer {
 
 export interface SystemCapabilities {
   database: 'mongodb' | 'local-json';
-  sttProvider: 'deepgram' | 'browser-speech-fallback';
+  sttProvider: 'deepgram' | 'gemini-chunked-and-web-speech' | 'browser-speech-fallback';
   llmProvider: 'gemini' | 'openai' | 'local-extractive';
   supportsDemoSimulation: boolean;
 }
