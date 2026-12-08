@@ -168,3 +168,5 @@ npm run dev
 3. Watch speaker-attributed words and latency appear live, press `H` to bookmark a highlight, then click **Stop & Generate Notes**.
 4. Click any extracted decision or action item to jump straight to the source transcript segment and audio timestamp.
 5. Click **Share Notes** and open the generated `/share/<token>` URL in an incognito window.
+6. <img width="1200" height="896" alt="image" src="https://github.com/user-attachments/assets/8544a07a-d4b0-4e65-be7c-3f6e684f7ed4" />
+
